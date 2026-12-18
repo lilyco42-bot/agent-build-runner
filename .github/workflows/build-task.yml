@@ -71,7 +71,7 @@ jobs:
           node scripts/build-task.mjs "$WORKSPACE" "$TASK_TEMPLATE" "$TASK_PROMPT"
           if [ "$TASK_TEMPLATE" = "android" ]; then
             (cd "$WORKSPACE/app" && gradle assembleDebug --no-daemon --console=plain)
-            cp "$WORKSPACE/app/build/outputs/apk/debug/app-debug.apk" "$RUNNER_TEMP/artifact.apk"
+            cp "$WORKSPACE/app/app/build/outputs/apk/debug/app-debug.apk" "$RUNNER_TEMP/artifact.apk"
             echo "ARTIFACT_FILE=$RUNNER_TEMP/artifact.apk" >> "$GITHUB_ENV"
             echo "ARTIFACT_NAME=task-${TASK_ID}.apk" >> "$GITHUB_ENV"
             echo "ARTIFACT_TYPE=application/vnd.android.package-archive" >> "$GITHUB_ENV"
