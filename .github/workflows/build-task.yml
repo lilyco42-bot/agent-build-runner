@@ -82,21 +82,69 @@ jobs:
             echo "ARTIFACT_TYPE=application/zip" >> "$GITHUB_ENV"
           fi
 
+      - name: Upload artifact to kuake studio (optional)
+        id: kuake
+        env:
+          KUAKE_COOKIE: ${{ secrets.KUAKE_COOKIE }}
+        run: |
+          set -u
+          echo "link=" >> "$GITHUB_OUTPUT"
+          echo "note=" >> "$GITHUB_OUTPUT"
+          if [ -z "${KUAKE_COOKIE:-}" ]; then echo "kuake not configured"; exit 0; fi
+          KS_DIR="$RUNNER_TEMP/kuake"
+          mkdir -p "$KS_DIR/home/.config/kuake" "$KS_DIR/tmp"
+          curl -fsSL -m 180 -o "$KS_DIR/ks.tgz" "https://github.com/lilyco-42/kuake-studio/releases/download/v0.5.20/kuake-studio-0.5.20-linux-x64.tar.gz" || { echo "kuake download failed"; exit 0; }
+          tar -xzf "$KS_DIR/ks.tgz" -C "$KS_DIR"
+          KS="$KS_DIR/kuake-studio-0.5.20-linux-x64/kuake-studio"
+          chmod +x "$KS"
+          export HOME="$KS_DIR/home" TMPDIR="$KS_DIR/tmp"
+          node -e 'require("fs").writeFileSync(process.env.HOME+"/.config/kuake/.env", "KUAKE_COOKIE=\x27" + process.env.KUAKE_COOKIE + "\x27\n", { mode: 0o600 })'
+          NS="$(printf '%s' "$TASK_NAMESPACE" | tr -cd 'A-Za-z0-9_/-')"
+          DEST="/lain42-releases/agent-build/$NS/$ARTIFACT_NAME"
+          if ! "$KS" --cli upload --file "$ARTIFACT_FILE" --dest "$DEST" --json > "$KS_DIR/up.json" 2> "$KS_DIR/up.err"; then
+            echo "kuake upload failed"; tail -c 300 "$KS_DIR/up.err" || true; exit 0
+          fi
+          if ! grep -q '"code": "OK"' "$KS_DIR/up.json"; then echo "kuake upload not ok"; exit 0; fi
+          "$KS" --cli share --path "$DEST" --days 1 --passcode --json > "$KS_DIR/share.json" 2> "$KS_DIR/share.err" || { echo "kuake share failed"; exit 0; }
+          eval "$(node -e '
+            const fs = require("fs");
+            const t = fs.readFileSync(process.argv[1], "utf8");
+            const j = JSON.parse(t.slice(t.indexOf("{")));
+            const link = (j && j.data && j.data.share_url) || "";
+            const note = (j && j.data && j.data.passcode) || "";
+            const ok = /^https:\/\/pan\.quark\.cn\/s\/[A-Za-z0-9]+$/.test(link);
+            console.log("QK_LINK=" + JSON.stringify(ok ? link : ""));
+            console.log("QK_NOTE=" + JSON.stringify(ok ? note : ""));
+          ' "$KS_DIR/share.json")"
+          if [ -n "${QK_LINK:-}" ]; then
+            echo "link=$QK_LINK" >> "$GITHUB_OUTPUT"
+            echo "note=$QK_NOTE" >> "$GITHUB_OUTPUT"
+            echo "kuake share ready"
+          fi
+
       - name: Deliver artifact link (no persistent runner disk)
         env:
           CALLBACK_URL: ${{ secrets.TASK_CALLBACK_URL }}
           CALLBACK_SECRET: ${{ secrets.TASK_CALLBACK_SECRET }}
           EXTERNAL_LINK: ${{ secrets.KUAKE_SHARE_LINK }}
+          KUAKE_LINK: ${{ steps.kuake.outputs.link }}
+          KUAKE_NOTE: ${{ steps.kuake.outputs.note }}
         run: |
           set -euo pipefail
           test -n "$CALLBACK_URL" && test -n "$CALLBACK_SECRET"
-          if [ -n "$EXTERNAL_LINK" ]; then
-            # kuake studio 最新版直接分享链接（不落盘交付钩子）
+          if [ -n "${KUAKE_LINK:-}" ]; then
+            # kuake studio 最新版分享链接 + 提取码（产物不落持久盘）
+            curl -fsS -X POST "$CALLBACK_URL/api/tasks/$TASK_ID/artifact" \
+              -H "X-Task-Secret: $CALLBACK_SECRET" -H "X-Artifact-Name: $ARTIFACT_NAME" \
+              -H "X-External-Link: $KUAKE_LINK" -H "X-Artifact-Note: $KUAKE_NOTE" \
+              -H "Content-Type: $ARTIFACT_TYPE" --data-binary @/dev/null
+          elif [ -n "$EXTERNAL_LINK" ]; then
+            # 外部固定链接交付钩子（兼容旧配置）
             curl -fsS -X POST "$CALLBACK_URL/api/tasks/$TASK_ID/artifact" \
               -H "X-Task-Secret: $CALLBACK_SECRET" -H "X-Artifact-Name: $ARTIFACT_NAME" \
               -H "X-External-Link: $EXTERNAL_LINK" -H "Content-Type: $ARTIFACT_TYPE" --data-binary @/dev/null
           else
-            # 临时对象存储：仅存于任务命名空间，过期自动清理
+            # 兜底：临时对象存储，仅存于任务命名空间，过期自动清理
             curl -fsS -X POST "$CALLBACK_URL/api/tasks/$TASK_ID/artifact" \
               -H "X-Task-Secret: $CALLBACK_SECRET" -H "X-Artifact-Name: $ARTIFACT_NAME" \
               -H "Content-Type: $ARTIFACT_TYPE" --data-binary "@$ARTIFACT_FILE"
@@ -114,4 +162,4 @@ jobs:
 
       - name: Clean isolated workspace
         if: always()
-        run: rm -rf "$WORKSPACE" "$RUNNER_TEMP/artifact.apk" "$RUNNER_TEMP/artifact.zip"
+        run: rm -rf "$WORKSPACE" "$RUNNER_TEMP/artifact.apk" "$RUNNER_TEMP/artifact.zip" "$RUNNER_TEMP/kuake"

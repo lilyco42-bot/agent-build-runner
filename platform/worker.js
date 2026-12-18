@@ -2,6 +2,22 @@
 const json = (data, status = 200, extra = {}) => Response.json(data, { status, headers: { "Cache-Control": "no-store", ...extra } });
 const err = (status, error, message) => json({ ok: false, error, message }, status);
 const rid = (p) => p + "_" + [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, "0")).join("");
+const ALLOWED_ORIGINS = new Set([
+  "https://lain42.top", "https://www.lain42.top", "https://lilyco42.top", "https://www.lilyco42.top",
+  "http://localhost:4173", "http://localhost:5173", "http://127.0.0.1:4173", "http://127.0.0.1:5173",
+]);
+function corsHeaders(req) {
+  const origin = req.headers.get("Origin") || "";
+  const allow = ALLOWED_ORIGINS.has(origin) ? origin : "https://lain42.top";
+  return {
+    "Access-Control-Allow-Origin": allow,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Max-Age": "600",
+    "Vary": "Origin",
+  };
+}
+async function cleanupExpired(env) { try { const cutoff = Date.now(); const rows = await env.DB.prepare("SELECT id,artifact_key FROM tasks WHERE expires_at IS NOT NULL AND expires_at < ? LIMIT 50").bind(cutoff).all(); for (const r of rows.results || []) { if (r.artifact_key) { try { await env.ARTIFACTS.delete(r.artifact_key); } catch (_) {} } await env.DB.prepare("DELETE FROM tasks WHERE id=?").bind(r.id).run(); } } catch (_) {} }
 
 function envOf(env) {
   return {
@@ -40,6 +56,7 @@ async function dispatch(env, payload) {
 async function route(req, env, ctx) {
   const url = new URL(req.url);
   const p = url.pathname;
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(req) });
   if (req.method === "GET" && p === "/health") return json({ ok: true, service: "agent-build-runner", delivery: "r2-temp-link", isolation: "user-namespace" });
 
   if (req.method === "POST" && p === "/api/tasks") {
@@ -49,6 +66,7 @@ async function route(req, env, ctx) {
     const prompt = String(body.prompt || "").trim().slice(0, 1000);
     const template = ["android", "web"].includes(body.template) ? body.template : "android";
     if (!prompt) return err(400, "EMPTY_PROMPT", "请描述要实现的需求");
+    ctx && ctx.waitUntil ? ctx.waitUntil(cleanupExpired(env)) : null;
     const id = rid("t");
     const now = Date.now();
     const ns = `u-${user.id.slice(0, 16)}/${id}`;
@@ -61,11 +79,29 @@ async function route(req, env, ctx) {
     return json({ ok: d.ok, task: row, dispatch: d }, d.ok ? 201 : 502);
   }
 
+  if (req.method === "GET" && p === "/api/tasks") {
+    const user = await authUser(req, env);
+    if (!user) return err(401, "UNAUTHORIZED", "请先登录");
+    const rows = await env.DB.prepare("SELECT id,user_id,namespace,template,prompt,status,error,created_at,updated_at,expires_at,link,note FROM tasks WHERE user_id=? ORDER BY created_at DESC LIMIT 50").bind(user.id).all();
+    return json({ ok: true, tasks: rows.results || [] });
+  }
+
+  if (req.method === "POST" && p.startsWith("/api/tasks/") && p.endsWith("/cancel")) {
+    const user = await authUser(req, env);
+    if (!user) return err(401, "UNAUTHORIZED", "请先登录");
+    const id = p.slice("/api/tasks/".length, -"/cancel".length);
+    const row = await env.DB.prepare("SELECT id,status FROM tasks WHERE id=? AND user_id=?").bind(id, user.id).first();
+    if (!row) return err(404, "NOT_FOUND", "任务不存在");
+    if (!["queued", "running"].includes(row.status)) return err(409, "NOT_CANCELLABLE", "当前状态无法取消");
+    await env.DB.prepare("UPDATE tasks SET status='cancelled', error=?, updated_at=? WHERE id=?").bind("用户取消", Date.now(), id).run();
+    return json({ ok: true, id, status: "cancelled" });
+  }
+
   if (req.method === "GET" && p.startsWith("/api/tasks/")) {
     const user = await authUser(req, env);
     if (!user) return err(401, "UNAUTHORIZED", "请先登录");
     const id = p.slice("/api/tasks/".length);
-    const row = await env.DB.prepare("SELECT id,user_id,namespace,template,prompt,status,created_at,updated_at,expires_at,link FROM tasks WHERE id=? AND user_id=?").bind(id, user.id).first();
+    const row = await env.DB.prepare("SELECT id,user_id,namespace,template,prompt,status,created_at,updated_at,expires_at,link,note FROM tasks WHERE id=? AND user_id=?").bind(id, user.id).first();
     if (!row) return err(404, "NOT_FOUND", "任务不存在");
     return json({ ok: true, task: row });
   }
@@ -76,7 +112,7 @@ async function route(req, env, ctx) {
     const id = p.slice("/api/tasks/".length, -"/status".length);
     const body = await req.json().catch(() => ({}));
     const st = ["running", "failed", "queued"].includes(body.status) ? body.status : "running";
-    await env.DB.prepare("UPDATE tasks SET status=?, error=?, updated_at=? WHERE id=?").bind(st, body.error ? String(body.error).slice(0, 200) : null, Date.now(), id).run();
+    await env.DB.prepare("UPDATE tasks SET status=?, error=?, updated_at=? WHERE id=? AND status != 'cancelled'").bind(st, body.error ? String(body.error).slice(0, 200) : null, Date.now(), id).run();
     return json({ ok: true, id, status: st });
   }
 
@@ -86,11 +122,13 @@ async function route(req, env, ctx) {
     const id = p.slice("/api/tasks/".length, -"/artifact".length);
     const task = await env.DB.prepare("SELECT * FROM tasks WHERE id=?").bind(id).first();
     if (!task) return err(404, "NOT_FOUND", "任务不存在");
+    if (task.status === "cancelled") return err(409, "CANCELLED", "任务已取消");
     const cl = Number(req.headers.get("Content-Length") || 0);
     if (cl > c.maxArtifact) return err(413, "TOO_LARGE", "产物超过大小限制");
     const name = String(req.headers.get("X-Artifact-Name") || "artifact.bin").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80);
     const key = `${task.namespace}/${name}`;
     let link = String(req.headers.get("X-External-Link") || "");
+    const note = String(req.headers.get("X-Artifact-Note") || "").slice(0, 60) || null;
     const ct = req.headers.get("Content-Type") || "application/octet-stream";
     if (!link) {
       const buf = await req.arrayBuffer();
@@ -100,11 +138,11 @@ async function route(req, env, ctx) {
       await env.ARTIFACTS.put(key, buf, { httpMetadata: { contentType: ct } });
       const token = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
       link = `${url.origin}/artifact/${id}/${token}?name=${encodeURIComponent(name)}`;
-      await env.DB.prepare("UPDATE tasks SET artifact_key=?, artifact_token=?, link=?, status='succeeded', updated_at=?, expires_at=? WHERE id=?")
+      await env.DB.prepare("UPDATE tasks SET artifact_key=?, artifact_token=?, link=?, note=NULL, status='succeeded', updated_at=?, expires_at=? WHERE id=?")
         .bind(key, token, link, Date.now(), Date.now() + c.ttlSec * 1000, id).run();
     } else {
-      await env.DB.prepare("UPDATE tasks SET link=?, status='succeeded', updated_at=?, expires_at=? WHERE id=?")
-        .bind(link, Date.now(), Date.now() + c.ttlSec * 1000, id).run();
+      await env.DB.prepare("UPDATE tasks SET link=?, note=?, status='succeeded', updated_at=?, expires_at=? WHERE id=?")
+        .bind(link, note, Date.now(), Date.now() + c.ttlSec * 1000, id).run();
     }
     return json({ ok: true, id, link });
   }
@@ -122,13 +160,12 @@ async function route(req, env, ctx) {
 }
 
 export default {
-  async fetch(req, env, ctx) { try { return await route(req, env, ctx); } catch (e) { return err(500, "SERVER_ERROR", String((e && e.message) || e).slice(0, 200)); } },
-  async scheduled(_event, env, ctx) {
-    const cutoff = Date.now();
-    const rows = await env.DB.prepare("SELECT id,artifact_key FROM tasks WHERE expires_at IS NOT NULL AND expires_at < ?").bind(cutoff).all();
-    for (const r of rows.results || []) {
-      if (r.artifact_key) { try { await env.ARTIFACTS.delete(r.artifact_key); } catch (_) {} }
-      await env.DB.prepare("DELETE FROM tasks WHERE id=?").bind(r.id).run();
-    }
+  async fetch(req, env, ctx) {
+    let res;
+    try { res = await route(req, env, ctx); } catch (e) { res = err(500, "SERVER_ERROR", String((e && e.message) || e).slice(0, 200)); }
+    const headers = new Headers(res.headers);
+    for (const [k, v] of Object.entries(corsHeaders(req))) headers.set(k, v);
+    return new Response(res.body, { status: res.status, headers });
   },
+  async scheduled(_event, env, ctx) { await cleanupExpired(env); },
 };
