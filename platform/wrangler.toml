@@ -1,0 +1,17 @@
+name = "agent-build-runner"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+[vars]
+GITHUB_REPO = "lilyco42-bot/agent-build-runner"
+ARTIFACT_TTL_SECONDS = "86400"
+MAX_ARTIFACT_BYTES = "83886080"
+[[d1_databases]]
+binding = "DB"
+database_name = "agent-build-runner"
+database_id = "REPLACE_D1_ID"
+[[r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "agent-build-artifacts"
+[triggers]
+crons = ["23 * * * *"]

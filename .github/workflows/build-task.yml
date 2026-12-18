@@ -1,0 +1,117 @@
+name: Agent Build Task
+
+on:
+  repository_dispatch:
+    types: [build-task]
+  workflow_dispatch:
+    inputs:
+      taskId: { required: true }
+      namespace: { required: true }
+      template: { default: "android" }
+      prompt: { required: true }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event.client_payload.taskId || inputs.taskId }}
+  cancel-in-progress: false
+
+env:
+  TASK_ID: ${{ github.event.client_payload.taskId || inputs.taskId }}
+  TASK_NAMESPACE: ${{ github.event.client_payload.namespace || inputs.namespace }}
+  TASK_TEMPLATE: ${{ github.event.client_payload.template || inputs.template || 'android' }}
+  TASK_PROMPT: ${{ github.event.client_payload.prompt || inputs.prompt }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout runner scripts
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Sanitize task identity
+        run: |
+          ID="$(printf '%s' "$TASK_ID" | tr -cd 'A-Za-z0-9_')"
+          NS="$(printf '%s' "$TASK_NAMESPACE" | tr -cd 'A-Za-z0-9_/-')"
+          test -n "$ID"
+          test -n "$NS"
+          echo "TASK_ID=$ID" >> "$GITHUB_ENV"
+          echo "TASK_NAMESPACE=$NS" >> "$GITHUB_ENV"
+          echo "WORKSPACE=$RUNNER_TEMP/ws/$NS" >> "$GITHUB_ENV"
+
+      - name: Notify start (optional callback)
+        env:
+          CALLBACK_URL: ${{ secrets.TASK_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.TASK_CALLBACK_SECRET }}
+        run: |
+          if [ -n "$CALLBACK_URL" ] && [ -n "$CALLBACK_SECRET" ]; then
+            curl -fsS -X POST "$CALLBACK_URL/api/tasks/$TASK_ID/status" -H "X-Task-Secret: $CALLBACK_SECRET" -H 'Content-Type: application/json' -d '{"status":"running"}' || true
+          fi
+
+      - name: Generate and build in isolated workspace
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORKSPACE"
+          node scripts/build-task.mjs "$WORKSPACE" "$TASK_TEMPLATE" "$TASK_PROMPT"
+          if [ "$TASK_TEMPLATE" = "android" ]; then
+            (cd "$WORKSPACE/app" && gradle assembleDebug --no-daemon --console=plain)
+            cp "$WORKSPACE/app/build/outputs/apk/debug/app-debug.apk" "$RUNNER_TEMP/artifact.apk"
+            echo "ARTIFACT_FILE=$RUNNER_TEMP/artifact.apk" >> "$GITHUB_ENV"
+            echo "ARTIFACT_NAME=task-${TASK_ID}.apk" >> "$GITHUB_ENV"
+            echo "ARTIFACT_TYPE=application/vnd.android.package-archive" >> "$GITHUB_ENV"
+          else
+            (cd "$WORKSPACE/app" && zip -qr "$RUNNER_TEMP/artifact.zip" .)
+            echo "ARTIFACT_FILE=$RUNNER_TEMP/artifact.zip" >> "$GITHUB_ENV"
+            echo "ARTIFACT_NAME=task-${TASK_ID}.zip" >> "$GITHUB_ENV"
+            echo "ARTIFACT_TYPE=application/zip" >> "$GITHUB_ENV"
+          fi
+
+      - name: Deliver artifact link (no persistent runner disk)
+        env:
+          CALLBACK_URL: ${{ secrets.TASK_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.TASK_CALLBACK_SECRET }}
+          EXTERNAL_LINK: ${{ secrets.KUAKE_SHARE_LINK }}
+        run: |
+          set -euo pipefail
+          test -n "$CALLBACK_URL" && test -n "$CALLBACK_SECRET"
+          if [ -n "$EXTERNAL_LINK" ]; then
+            # kuake studio 最新版直接分享链接（不落盘交付钩子）
+            curl -fsS -X POST "$CALLBACK_URL/api/tasks/$TASK_ID/artifact" \
+              -H "X-Task-Secret: $CALLBACK_SECRET" -H "X-Artifact-Name: $ARTIFACT_NAME" \
+              -H "X-External-Link: $EXTERNAL_LINK" -H "Content-Type: $ARTIFACT_TYPE" --data-binary @/dev/null
+          else
+            # 临时对象存储：仅存于任务命名空间，过期自动清理
+            curl -fsS -X POST "$CALLBACK_URL/api/tasks/$TASK_ID/artifact" \
+              -H "X-Task-Secret: $CALLBACK_SECRET" -H "X-Artifact-Name: $ARTIFACT_NAME" \
+              -H "Content-Type: $ARTIFACT_TYPE" --data-binary "@$ARTIFACT_FILE"
+          fi
+
+      - name: Report failure
+        if: failure()
+        env:
+          CALLBACK_URL: ${{ secrets.TASK_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.TASK_CALLBACK_SECRET }}
+        run: |
+          if [ -n "$CALLBACK_URL" ] && [ -n "$CALLBACK_SECRET" ]; then
+            curl -fsS -X POST "$CALLBACK_URL/api/tasks/$TASK_ID/status" -H "X-Task-Secret: $CALLBACK_SECRET" -H 'Content-Type: application/json' -d '{"status":"failed","error":"github actions build failed"}' || true
+          fi
+
+      - name: Clean isolated workspace
+        if: always()
+        run: rm -rf "$WORKSPACE" "$RUNNER_TEMP/artifact.apk" "$RUNNER_TEMP/artifact.zip"
