@@ -13,7 +13,3 @@ database_id = "0926c8d5-fe89-4ff9-8ffb-c1cb7328c28c"
 [[r2_buckets]]
 binding = "ARTIFACTS"
 bucket_name = "agent-build-artifacts"
-
-routes = [
-  { pattern = "agent.lilyco42.top", custom_domain = true }
-]
